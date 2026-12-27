@@ -90,7 +90,9 @@ function seenBefore(start, len) {
     if (hashes[slot] === h && lens[slot] === len) {
       let equal = true;
       if (len > 64) {
-        equal = buf.subarray(s, s + len).compare(buf.subarray(start, start + len)) === 0;
+        // Offset form of Buffer.compare: same byte check, but no subarray
+        // views allocated per hash hit.
+        equal = buf.compare(buf, start, start + len, s, s + len) === 0;
       } else {
         for (let i = 0; i < len; i++) {
           if (buf[s + i] !== buf[start + i]) { equal = false; break; }
