@@ -1,119 +1,138 @@
-// Last-line deduper: keep each distinct line once, at its last
-// occurrence, in the order of those last occurrences.
-// Reads the only file in /input (<id>.in), writes /output/<id>.out.
-// INPUT_DIR/OUTPUT_DIR overrides exist only for the local self-test.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs from 'node:fs';
+import path from 'node:path';
 
-const inDir = process.env.INPUT_DIR || "/input";
-const outDir = process.env.OUTPUT_DIR || "/output";
-const name = readdirSync(inDir)[0];
-const id = name.endsWith(".in") ? name.slice(0, -3) : name;
-const buf = readFileSync(inDir + "/" + name);
-const n = buf.length;
-const outPath = outDir + "/" + id + ".out";
+const INPUT_DIR = process.env.INPUT_DIR || '/input';
+const OUTPUT_DIR = process.env.OUTPUT_DIR || '/output';
 
-if (n === 0) {
-  writeFileSync(outPath, buf);
-} else {
-  const imul = Math.imul;
-
-  // Output is built backwards into the tail of `out`: scanning the input
-  // from the end, the first meeting of a line is its last occurrence, so
-  // kept lines copied backwards end up in forward order. One spare byte
-  // covers a missing final LF (output always ends with a single LF).
-  const out = Buffer.allocUnsafe(n + 1);
-  let writePos = n + 1;
-
-  // Open-addressing hash table, interleaved [hash, start + 1] pairs;
-  // start + 1 == 0 marks an empty slot. Sized from the input length and
-  // doubled at 70% load, so probing stays short even for tiny lines.
-  let cap = 16;
-  while (cap * 4 < n) cap <<= 1;
-  let mask = cap - 1;
-  let threshold = (cap * 7 / 10) | 0;
-  let table = new Int32Array(cap * 2);
-  let count = 0;
-
-  function grow() {
-    const old = table;
-    cap <<= 1;
-    mask = cap - 1;
-    threshold = (cap * 7 / 10) | 0;
-    table = new Int32Array(cap * 2);
-    for (let j = 0; j < old.length; j += 2) {
-      const sp = old[j + 1];
-      if (sp !== 0) {
-        const x = old[j];
-        let idx = x & mask;
-        while (table[(idx << 1) + 1] !== 0) idx = (idx + 1) & mask;
-        table[idx << 1] = x;
-        table[(idx << 1) + 1] = sp;
-      }
-    }
-  }
-
-  // Backward scan: hash each line's bytes in reverse (FNV-1a style, full
-  // line, so planted collisions for a forward/sampled hash do not carry
-  // over), and at each LF boundary look the line up. Every hash hit is
-  // verified byte-for-byte, so a collision can only cost time.
-  // `end` excludes a trailing LF: it terminates the last line rather
-  // than starting an extra empty one. i == -1 is the start-of-file
-  // boundary for the first line.
-  const end = buf[n - 1] === 10 ? n - 1 : n;
-  let h = 0x811c9dc5;
-  let len = 0;
-  for (let i = end - 1; i >= -1; i--) {
-    if (i >= 0) {
-      const b = buf[i];
-      if (b !== 10) {
-        h = imul(h ^ b, 0x01000193);
-        len++;
-        continue;
-      }
-    }
-    const start = i + 1;
-    // Avalanche the hash (with length) before taking table index bits.
-    let x = h ^ len;
-    x ^= x >>> 16;
-    x = imul(x, 0x85ebca6b);
-    x ^= x >>> 13;
-    let idx = x & mask;
-    for (;;) {
-      const base = idx << 1;
-      const sp = table[base + 1];
-      if (sp === 0) {
-        table[base] = x;
-        table[base + 1] = start + 1;
-        count++;
-        writePos -= len + 1;
-        out[writePos + len] = 10;
-        if (len > 64) buf.copy(out, writePos, start, start + len);
-        else for (let k = 0; k < len; k++) out[writePos + k] = buf[start + k];
-        if (count > threshold) grow();
+// Pick the first regular file in /input (sorted by name for determinism).
+let inputName = null;
+try {
+  const names = fs.readdirSync(INPUT_DIR).sort();
+  // Prefer a "<id>.in" file if the directory holds anything else.
+  const orderedNames = [
+    ...names.filter((n) => n.endsWith('.in')),
+    ...names.filter((n) => !n.endsWith('.in')),
+  ];
+  for (const name of orderedNames) {
+    try {
+      if (fs.statSync(path.join(INPUT_DIR, name)).isFile()) {
+        inputName = name;
         break;
       }
-      if (table[base] === x) {
-        const s = sp - 1;
-        // Same line iff the bytes match and the stored line ends exactly
-        // there: the byte after the stored segment is LF or EOF. A
-        // shorter stored line mismatches at its LF byte; a longer one
-        // fails this terminator test. No separate length array needed.
-        if (s + len <= n && (s + len === n || buf[s + len] === 10)) {
-          let same = true;
-          if (len > 64) {
-            same = buf.compare(buf, s, s + len, start, start + len) === 0;
-          } else {
-            for (let k = 0; k < len; k++) {
-              if (buf[start + k] !== buf[s + k]) { same = false; break; }
-            }
-          }
-          if (same) break; // duplicate: an earlier occurrence, drop it
+    } catch {
+      // Ignore entries that vanish or cannot be stat'ed.
+    }
+  }
+} catch {
+  inputName = null;
+}
+
+if (inputName !== null) {
+  const buf = fs.readFileSync(path.join(INPUT_DIR, inputName));
+  const len = buf.length;
+
+  // Map from 32-bit line hash -> entry [start, end, lastLineIndex],
+  // or an array of such entries when distinct lines collide on the hash.
+  const byHash = new Map();
+  let lineIndex = 0;
+  let start = 0;
+
+  while (start < len) {
+    // Native memchr-style scan for the next newline.
+    let nl = buf.indexOf(10, start);
+    const hasNewline = nl !== -1;
+    if (!hasNewline) nl = len;
+    const end = nl; // line is buf[start..end), excluding '\n'
+
+    // FNV-1a hash over the raw line bytes, seeded with the length.
+    // Long lines hash 4 bytes per step; short lines stay byte-wise.
+    // (Same line => same length => same path, so hashes stay consistent;
+    // any collision is resolved by the byte comparison below.)
+    let h = (0x811c9dc5 ^ (end - start)) | 0;
+    let i = start;
+    if (end - start >= 16) {
+      const chunkEnd = end - 3;
+      for (; i < chunkEnd; i += 4) {
+        h = Math.imul(h ^ buf.readUInt32LE(i), 0x01000193);
+      }
+    }
+    for (; i < end; i++) {
+      h = Math.imul(h ^ buf[i], 0x01000193);
+    }
+    h ^= h >>> 16;
+
+    const existing = byHash.get(h);
+    if (existing === undefined) {
+      byHash.set(h, [start, end, lineIndex]);
+    } else if (typeof existing[0] === 'number') {
+      // Single entry in this bucket: compare bytes to rule out collision.
+      if (
+        existing[1] - existing[0] === end - start &&
+        buf.compare(buf, start, end, existing[0], existing[1]) === 0
+      ) {
+        existing[0] = start;
+        existing[1] = end;
+        existing[2] = lineIndex;
+      } else {
+        byHash.set(h, [existing, [start, end, lineIndex]]);
+      }
+    } else {
+      // Collision bucket: find the byte-identical entry, if any.
+      let found = null;
+      for (let i = 0; i < existing.length; i++) {
+        const e = existing[i];
+        if (
+          e[1] - e[0] === end - start &&
+          buf.compare(buf, start, end, e[0], e[1]) === 0
+        ) {
+          found = e;
+          break;
         }
       }
-      idx = (idx + 1) & mask;
+      if (found !== null) {
+        found[0] = start;
+        found[1] = end;
+        found[2] = lineIndex;
+      } else {
+        existing.push([start, end, lineIndex]);
+      }
     }
-    h = 0x811c9dc5;
-    len = 0;
+
+    lineIndex++;
+    if (!hasNewline) break;
+    start = nl + 1;
   }
-  writeFileSync(outPath, out.subarray(writePos));
+
+  // Place each unique line at its last-occurrence index (linear, no sort),
+  // then emit in that order.
+  const ordered = new Array(lineIndex);
+  let outSize = 0;
+  for (const bucket of byHash.values()) {
+    if (typeof bucket[0] === 'number') {
+      ordered[bucket[2]] = bucket;
+      outSize += bucket[1] - bucket[0] + 1;
+    } else {
+      for (const e of bucket) {
+        ordered[e[2]] = e;
+        outSize += e[1] - e[0] + 1;
+      }
+    }
+  }
+
+  // Every output line is newline-terminated (empty input -> empty output).
+  const out = Buffer.allocUnsafe(outSize);
+  let offset = 0;
+  for (let i = 0; i < lineIndex; i++) {
+    const e = ordered[i];
+    if (e === undefined) continue;
+    buf.copy(out, offset, e[0], e[1]);
+    offset += e[1] - e[0];
+    out[offset++] = 10;
+  }
+
+  fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+  const outputName = inputName.endsWith('.in')
+    ? inputName.slice(0, -3) + '.out'
+    : inputName;
+  fs.writeFileSync(path.join(OUTPUT_DIR, outputName), out.subarray(0, offset));
 }
