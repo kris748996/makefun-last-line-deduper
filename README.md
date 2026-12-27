@@ -1,5 +1,12 @@
 # Last-Line Deduper: fastest Node 22 dedup
 
+[![make.fun](https://make.fun/badge/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133.svg)](https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133?utm_source=github&utm_medium=readme&utm_campaign=u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133)
+[![rank](https://make.fun/badge/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/kris748996/makefun-last-line-deduper/rank.svg)](https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133)
+[![reward](https://make.fun/badge/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/kris748996/makefun-last-line-deduper/reward.svg)](https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133?utm_source=github&utm_medium=readme&utm_campaign=u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133)
+
+Entry for make.fun bounty "Last-Line Deduper: fastest Node"
+(https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133).
+
 - Platform: make.fun (free bounty, prepared only — **not submitted**)
 - Listing: `u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133`
 - Reward: $2, winner-take-all, least CPU time among entries passing every
@@ -30,11 +37,11 @@
 ## Implementation
 
 Backward Buffer scan: the first meeting of a line from the end is its last
-occurrence. Membership is an open-addressing hash table over byte ranges
-(short lines hashed in full, long lines by length + head/middle/tail sample);
-every hash hit is verified byte-for-byte, so the planted 32-bit hash
-collisions can only cost time. Kept lines are compacted in place from the
-end of the buffer, preserving forward order with no second output buffer.
+occurrence. Each line is hashed in full over its reversed bytes (FNV-1a
+style, avalanched with its length) into an open-addressing hash table of
+interleaved [hash, start] pairs; every hash hit is verified byte-for-byte,
+so planted 32-bit hash collisions can only cost time. Kept lines are copied
+backwards into the tail of one output buffer, preserving forward order.
 
 ## Self-test
 
